@@ -1,8 +1,10 @@
 #include "unofficial_napi_error_utils.h"
 
 #include <algorithm>
+#include <cctype>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include "node_api.h"
@@ -100,6 +102,122 @@ std::string CallGetSourceMapErrorSource(v8::Isolate* isolate,
     return {};
   }
   return V8ValueToUtf8(isolate, result);
+}
+
+std::string_view TrimAsciiWhitespace(std::string_view value) {
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.front()))) {
+    value.remove_prefix(1);
+  }
+  while (!value.empty() &&
+         std::isspace(static_cast<unsigned char>(value.back()))) {
+    value.remove_suffix(1);
+  }
+  return value;
+}
+
+bool ParseDecimalInt(std::string_view value, int* out) {
+  if (out == nullptr || value.empty()) return false;
+  int parsed = 0;
+  for (char ch : value) {
+    if (!std::isdigit(static_cast<unsigned char>(ch))) return false;
+    parsed = (parsed * 10) + (ch - '0');
+  }
+  *out = parsed;
+  return true;
+}
+
+bool ParseStackFrameLocation(std::string_view frame,
+                             std::string* resource_name_out,
+                             int* line_number_out,
+                             int* column_number_out) {
+  if (resource_name_out == nullptr || line_number_out == nullptr ||
+      column_number_out == nullptr) {
+    return false;
+  }
+
+  frame = TrimAsciiWhitespace(frame);
+  if (frame.empty()) return false;
+  if (frame.rfind("at ", 0) == 0) frame.remove_prefix(3);
+  frame = TrimAsciiWhitespace(frame);
+  if (frame.empty()) return false;
+
+  const size_t open_paren = frame.rfind('(');
+  const size_t close_paren = frame.size() >= 1 ? frame.size() - 1 : 0;
+  if (open_paren != std::string_view::npos &&
+      close_paren > open_paren &&
+      frame[close_paren] == ')') {
+    frame = frame.substr(open_paren + 1, close_paren - open_paren - 1);
+  }
+  frame = TrimAsciiWhitespace(frame);
+  if (frame.empty()) return false;
+
+  const size_t last_colon = frame.rfind(':');
+  if (last_colon == std::string_view::npos) return false;
+  const size_t second_last_colon = frame.rfind(':', last_colon - 1);
+  if (second_last_colon == std::string_view::npos) return false;
+
+  int line_number = 0;
+  int column_number = 0;
+  if (!ParseDecimalInt(frame.substr(second_last_colon + 1,
+                                    last_colon - second_last_colon - 1),
+                       &line_number) ||
+      !ParseDecimalInt(frame.substr(last_colon + 1), &column_number)) {
+    return false;
+  }
+
+  std::string_view resource_name = frame.substr(0, second_last_colon);
+  resource_name = TrimAsciiWhitespace(resource_name);
+  if (resource_name.empty()) return false;
+
+  *resource_name_out = std::string(resource_name);
+  *line_number_out = line_number;
+  *column_number_out = column_number;
+  return true;
+}
+
+bool TryParseErrorStackTopFrame(napi_env env,
+                                napi_value error,
+                                std::string* resource_name_out,
+                                int* line_number_out,
+                                int* column_number_out) {
+  if (env == nullptr || error == nullptr || resource_name_out == nullptr ||
+      line_number_out == nullptr || column_number_out == nullptr) {
+    return false;
+  }
+
+  napi_value stack_value = nullptr;
+  if (napi_get_named_property(env, error, "stack", &stack_value) != napi_ok ||
+      stack_value == nullptr) {
+    return false;
+  }
+
+  napi_valuetype stack_type = napi_undefined;
+  if (napi_typeof(env, stack_value, &stack_type) != napi_ok ||
+      stack_type != napi_string) {
+    return false;
+  }
+
+  const std::string stack = V8ValueToUtf8(env->isolate, napi_v8_unwrap_value(stack_value));
+  if (stack.empty()) return false;
+
+  size_t line_start = stack.find('\n');
+  while (line_start != std::string::npos) {
+    ++line_start;
+    const size_t line_end = stack.find('\n', line_start);
+    const std::string_view frame(
+        stack.data() + line_start,
+        (line_end == std::string::npos ? stack.size() : line_end) - line_start);
+    if (ParseStackFrameLocation(frame,
+                                resource_name_out,
+                                line_number_out,
+                                column_number_out)) {
+      return true;
+    }
+    line_start = line_end;
+  }
+
+  return false;
 }
 
 std::string GetErrorSourceLineForStderrImpl(napi_env env, v8::Local<v8::Message> message) {
@@ -473,6 +591,12 @@ napi_status GetErrorSourcePositions(napi_env env,
   v8::Local<v8::Value> raw = napi_v8_unwrap_value(error);
   if (raw.IsEmpty() || !raw->IsObject()) return napi_invalid_arg;
 
+  std::string parsed_resource_name;
+  int parsed_line_number = 0;
+  int parsed_start_column = 0;
+  const bool has_parsed_stack_frame = TryParseErrorStackTopFrame(
+      env, error, &parsed_resource_name, &parsed_line_number, &parsed_start_column);
+
   v8::Local<v8::Message> msg = GetMessageFromError(env, error);
   if (msg.IsEmpty()) return napi_generic_failure;
 
@@ -486,15 +610,84 @@ napi_status GetErrorSourcePositions(napi_env env,
     return napi_generic_failure;
   }
 
-  out->source_line = napi_v8_wrap_value(env, source_line);
+  v8::Local<v8::Value> resource_name = msg->GetScriptOrigin().ResourceName();
+  const int effective_line_number = has_parsed_stack_frame ? parsed_line_number : line_number;
+  const int effective_start_column =
+      has_parsed_stack_frame ? parsed_start_column : msg->GetStartColumn(context).FromMaybe(0);
+  std::string mapped_source_line;
+  ErrorFormattingState state;
+  {
+    std::lock_guard<std::mutex> lock(g_error_formatting_mu);
+    auto it = g_error_formatting_states.find(env);
+    if (it != g_error_formatting_states.end()) {
+      state.source_maps_enabled = it->second.source_maps_enabled;
+      if (!it->second.get_source_map_error_source.IsEmpty()) {
+        state.get_source_map_error_source.Reset(
+            isolate, it->second.get_source_map_error_source.Get(isolate));
+      }
+    }
+  }
+
+  if (state.source_maps_enabled &&
+      !state.get_source_map_error_source.IsEmpty() &&
+      ((!resource_name.IsEmpty() && !resource_name->IsUndefined()) || has_parsed_stack_frame)) {
+    v8::Local<v8::Value> mapped_resource_name = resource_name;
+    if (has_parsed_stack_frame) {
+      v8::Local<v8::String> parsed_resource_name_v8;
+      if (!v8::String::NewFromUtf8(
+               isolate,
+               parsed_resource_name.c_str(),
+               v8::NewStringType::kNormal,
+               static_cast<int>(parsed_resource_name.size()))
+               .ToLocal(&parsed_resource_name_v8)) {
+        return napi_generic_failure;
+      }
+      mapped_resource_name = parsed_resource_name_v8;
+    }
+    mapped_source_line = CallGetSourceMapErrorSource(
+        isolate,
+        context,
+        state.get_source_map_error_source.Get(isolate),
+        mapped_resource_name,
+        effective_line_number,
+        effective_start_column);
+  }
+
+  if (!mapped_source_line.empty()) {
+    v8::Local<v8::String> mapped_source_line_v8;
+    if (!v8::String::NewFromUtf8(
+             isolate,
+             mapped_source_line.c_str(),
+             v8::NewStringType::kNormal,
+             static_cast<int>(mapped_source_line.size()))
+             .ToLocal(&mapped_source_line_v8)) {
+      return napi_generic_failure;
+    }
+    out->source_line = napi_v8_wrap_value(env, mapped_source_line_v8);
+  } else {
+    out->source_line = napi_v8_wrap_value(env, source_line);
+  }
+
   if (out->source_line == nullptr) return napi_generic_failure;
 
-  v8::Local<v8::Value> resource_name = msg->GetScriptOrigin().ResourceName();
-  out->script_resource_name = napi_v8_wrap_value(env, resource_name);
+  if (has_parsed_stack_frame) {
+    v8::Local<v8::String> parsed_resource_name_v8;
+    if (!v8::String::NewFromUtf8(
+             isolate,
+             parsed_resource_name.c_str(),
+             v8::NewStringType::kNormal,
+             static_cast<int>(parsed_resource_name.size()))
+             .ToLocal(&parsed_resource_name_v8)) {
+      return napi_generic_failure;
+    }
+    out->script_resource_name = napi_v8_wrap_value(env, parsed_resource_name_v8);
+  } else {
+    out->script_resource_name = napi_v8_wrap_value(env, resource_name);
+  }
   if (out->script_resource_name == nullptr) return napi_generic_failure;
 
-  out->line_number = line_number;
-  out->start_column = msg->GetStartColumn(context).FromMaybe(0);
+  out->line_number = effective_line_number;
+  out->start_column = effective_start_column;
   out->end_column = msg->GetEndColumn(context).FromMaybe(out->start_column + 1);
   return napi_ok;
 }

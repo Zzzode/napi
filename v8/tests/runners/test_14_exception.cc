@@ -150,3 +150,45 @@ TEST_F(Test14Exception, PreserveErrorSourceMessageStoresMappedArrowMessageWhenSo
   EXPECT_EQ(GetArrowMessage(s.env, error),
             "mapped.js:10\nconst boom = 1;\n      ^\n\n");
 }
+
+TEST_F(Test14Exception, GetErrorSourcePositionsUsesMappedSourceLineWhenSourceMapsEnabled) {
+  EnvScope s(runtime_.get());
+
+  ASSERT_EQ(unofficial_napi_set_source_maps_enabled(s.env, true), napi_ok);
+
+  napi_value callback_script = nullptr;
+  ASSERT_EQ(
+      napi_create_string_utf8(
+          s.env,
+          "((file, line, column) => `mapped:${file}:${line}:${column}`)",
+          NAPI_AUTO_LENGTH,
+          &callback_script),
+      napi_ok);
+  napi_value callback = nullptr;
+  ASSERT_EQ(napi_run_script(s.env, callback_script, &callback), napi_ok);
+  ASSERT_NE(callback, nullptr);
+  ASSERT_EQ(
+      unofficial_napi_set_get_source_map_error_source_callback(s.env, callback),
+      napi_ok);
+
+  napi_value script = nullptr;
+  ASSERT_EQ(
+      napi_create_string_utf8(
+          s.env,
+          "({ stack: 'Error: boom\\n    at fn (/tmp/example.js:7:9)' })",
+          NAPI_AUTO_LENGTH,
+          &script),
+      napi_ok);
+  napi_value error = nullptr;
+  ASSERT_EQ(napi_run_script(s.env, script, &error), napi_ok);
+  ASSERT_NE(error, nullptr);
+
+  unofficial_napi_error_source_positions positions = {};
+  ASSERT_EQ(unofficial_napi_get_error_source_positions(s.env, error, &positions), napi_ok);
+  ASSERT_NE(positions.source_line, nullptr);
+  EXPECT_EQ(ValueToUtf8(s.env, positions.source_line), "mapped:/tmp/example.js:7:9");
+  ASSERT_NE(positions.script_resource_name, nullptr);
+  EXPECT_EQ(ValueToUtf8(s.env, positions.script_resource_name), "/tmp/example.js");
+  EXPECT_EQ(positions.line_number, 7);
+  EXPECT_EQ(positions.start_column, 9);
+}
